@@ -14,7 +14,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const GAME = join(ROOT, 'game');
 const SHOTS = join(ROOT, 'screenshots');
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png' };
 
 const server = createServer((req, res) => {
   const p = join(GAME, decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html');
@@ -33,6 +33,9 @@ page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + 
 
 await page.goto(`http://127.0.0.1:${port}/index.html`);
 await page.waitForTimeout(800);
+// Plant sprite sheets must be loaded before the cover shot, or beds fall
+// back to the vector painter.
+await page.waitForFunction(() => window.__plantSheetsReady === true, null, { timeout: 15000 });
 
 // 1. Cover: golden-hour garden, beds at all stages.
 await page.evaluate(() => window.__garden.plantDemo());
