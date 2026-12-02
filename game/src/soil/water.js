@@ -1,48 +1,35 @@
-// Water: one well, one daily budget, three competing uses. Water is the
-// resource the whole game fights over.
-import { seasonFor } from '../seasons/calendar.js';
+// game/src/soil/water.js — The Season Ledger: one well, one daily budget,
+// three competing uses for every unit of water.
+import { wellBudgetFor } from '../state.js';
 
-export const W_START = 50;
-export const W_MAX = 100;
-export const W_GROW_MIN = 40; // a crop only grows when moisture is at least this
-export const W_LEACH_AT = 90; // watering above this leaches nutrients
+export const WATER_PER_BED = 40;   // +40 moisture per water unit
+export const TEA_N = 15;           // compost tea: +15 N
+export const PRESERVE_UNITS = 3;   // 3 crop units -> 1 jar
 
-// Daily well budget by season. Summer drought is the squeeze.
-export function wellBudget(day) {
-  const s = seasonFor(day).id;
-  if (s === 'spring') return 14;
-  if (s === 'summer') return 7;
-  if (s === 'autumn') return 10;
-  return 8; // winter
+export function refillWell(state) {
+  state.wellMax = wellBudgetFor(state.day);
+  state.well = state.wellMax;
 }
 
-// Moisture lost overnight. Summer heat drinks double; spring rain softens it.
-export function moistureDecay(day) {
-  const s = seasonFor(day).id;
-  if (s === 'summer') return 40;
-  if (s === 'spring') return 15;
-  return 25;
-}
-
-// Spring rain: free moisture for every bed each morning.
-export function springRain(day) {
-  return seasonFor(day).id === 'spring' ? 20 : 0;
-}
-
-// Water one bed. Returns { ok, leached }.
-export function waterBed(state, bed) {
-  if (state.well <= 0) return { ok: false, leached: false };
-  const leached = bed.w >= W_LEACH_AT;
-  if (leached) bed.n = Math.max(0, bed.n - 10);
-  bed.w = Math.min(W_MAX, bed.w + 40);
-  state.well -= 1;
-  return { ok: true, leached };
-}
-
-// Compost tea: 1 well unit for +15 N on a bed.
-export function compostTea(state, bed) {
-  if (state.well <= 0) return false;
-  state.well -= 1;
-  bed.n = Math.min(100, bed.n + 15);
+export function spendWell(state, n = 1) {
+  if (state.well < n) return false;
+  state.well -= n;
   return true;
+}
+
+// Preserves: 3 harvested units -> 1 jar (sells 12c, 24c in festival week).
+export function makePreserves(state) {
+  const ids = Object.keys(state.harvest).filter((id) => state.harvest[id] > 0);
+  let total = ids.reduce((s, id) => s + state.harvest[id], 0);
+  if (total < PRESERVE_UNITS) return { ok: false, why: 'need 3 harvested units' };
+  let need = PRESERVE_UNITS;
+  for (const id of ids) {
+    const take = Math.min(state.harvest[id], need);
+    state.harvest[id] -= take;
+    need -= take;
+    if (need === 0) break;
+  }
+  state.jars += 1;
+  state.goals.jarsBrewed += 1;
+  return { ok: true };
 }

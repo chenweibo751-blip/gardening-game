@@ -1,39 +1,55 @@
-// The Harvest Festival: three goals per year, each +500, and the final
-// score on day 28 — coins + jars × 12 + average soil N × 5 + goals × 500.
-import { averageNutrients } from '../soil/nutrients.js';
+// game/src/market/festival.js — Festival goals (+500 each) and the final
+// score on day 28: coins + jars x 12 + average soil N x 5 + goals x 500.
+import { avgN } from '../state.js';
 
-export function makeGoals() {
+export const GOAL_REWARD = 500;
+
+export function goalStatus(state) {
   return [
-    { id: 'festival10', text: 'Harvest 10 Festival-family crops', done: false, reward: 500 },
-    { id: 'soil60', text: 'Keep average soil N at 60+ on day 28', done: false, reward: 500 },
-    { id: 'jars5', text: 'Brew 5 jars of preserves', done: false, reward: 500 },
+    {
+      id: 'harvest',
+      text: 'Harvest 10 ' + festivalFamilyName(state) + ' crops',
+      done: state.goals.festivalHarvest >= 10,
+      progress: Math.min(10, state.goals.festivalHarvest) + ' / 10',
+    },
+    {
+      id: 'soil',
+      text: 'Keep average soil N >= 60 at day 28',
+      done: avgN(state) >= 60,
+      progress: Math.round(avgN(state)) + ' / 60',
+    },
+    {
+      id: 'jars',
+      text: 'Brew 5 jars of preserves',
+      done: state.goals.jarsBrewed >= 5,
+      progress: Math.min(5, state.goals.jarsBrewed) + ' / 5',
+    },
   ];
 }
 
-export function goalProgress(state, goal) {
-  if (goal.id === 'festival10') return Math.min(10, state.stats.festivalHarvests) + ' / 10';
-  if (goal.id === 'soil60') return averageNutrients(state.beds) + ' / 60 avg N';
-  if (goal.id === 'jars5') return Math.min(5, state.stats.jarsBrewed) + ' / 5';
-  return '';
+export function festivalFamilyName(state) {
+  const fam = { Spring: 'Leaf', Summer: 'Fruit', Autumn: 'Root', Winter: 'Legume' };
+  const season = ['Spring', 'Summer', 'Autumn', 'Winter'][Math.min(3, Math.floor((state.day - 1) / 7))];
+  return fam[season];
 }
 
-export function checkGoals(state) {
-  for (const g of state.goals) {
-    if (g.done) continue;
-    if (g.id === 'festival10' && state.stats.festivalHarvests >= 10) g.done = true;
-    if (g.id === 'jars5' && state.stats.jarsBrewed >= 5) g.done = true;
-    if (g.id === 'soil60' && state.day >= 28 && averageNutrients(state.beds) >= 60) g.done = true;
-  }
+export function goalsDone(state) {
+  return goalStatus(state).filter((g) => g.done).length;
 }
 
 export function finalScore(state) {
-  const avgN = averageNutrients(state.beds);
-  const goalsDone = state.goals.filter((g) => g.done).length;
-  const parts = [
-    { label: 'Coins', value: state.coins },
-    { label: 'Jars × 12', value: state.jars * 12 },
-    { label: 'Avg soil N × 5', value: avgN * 5 },
-    { label: 'Festival goals × 500', value: goalsDone * 500 },
-  ];
-  return { parts, total: parts.reduce((s, p) => s + p.value, 0), avgN, goalsDone };
+  const goals = goalsDone(state);
+  const soilBonus = Math.round(avgN(state)) * 5;
+  const jarBonus = state.jars * 12;
+  const total = state.coins + jarBonus + soilBonus + goals * GOAL_REWARD;
+  return {
+    coins: state.coins,
+    jars: state.jars,
+    jarBonus,
+    avgN: Math.round(avgN(state)),
+    soilBonus,
+    goals,
+    goalBonus: goals * GOAL_REWARD,
+    total,
+  };
 }

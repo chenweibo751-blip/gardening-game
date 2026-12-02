@@ -1,35 +1,50 @@
-// The frost front: from day 17 it advances one row per day from the
-// north edge of the garden. Unprotected crops in a frosted row die.
-// Straw mulch shields one bed for the season. The front is drawn on the
-// garden and warned about days ahead.
-export const FROST_START_DAY = 17;
+// game/src/seasons/frost.js — The frost front: from day 17 it starts at row 0
+// and advances one row per day. Unprotected crops in a frosted row die.
+// Straw mulch (5 coins, or 2 harvested units) shields one bed for the season.
+import { rowOf } from '../state.js';
 
-// Which row the frost has reached on a given day (-1 = not started).
-export function frostRowFor(day) {
-  if (day < FROST_START_DAY) return -1;
-  return Math.min(3, day - FROST_START_DAY);
-}
+export const MULCH_PRICE = 5;
+export const MULCH_UNITS = 2;
 
-// Days until the frost reaches a given row (Infinity if it never will
-// before the year ends, or it already passed).
-export function frostEta(day, row) {
-  const start = FROST_START_DAY + row;
-  if (day > start) return -1; // already frosted
-  return start - day;
+export function frostRowFor(day, frostStartDay = 17) {
+  if (day < frostStartDay) return -1;
+  return Math.min(3, day - frostStartDay);
 }
 
 export function applyFrost(state) {
-  const row = frostRowFor(state.day);
+  const row = frostRowFor(state.day, state.frostStartDay);
+  state.frostRow = row;
   if (row < 0) return [];
   const killed = [];
-  for (let c = 0; c < 4; c++) {
-    const bed = state.beds[row * 4 + c];
-    bed.frosted = true;
-    if (bed.crop && !bed.mulched) {
-      killed.push({ bed: row * 4 + c, crop: bed.crop.id });
+  state.beds.forEach((bed, i) => {
+    if (rowOf(i) <= row && bed.crop && !bed.mulched) {
       bed.crop = null;
-      bed.grown = 0;
+      bed.stage = 0;
+      bed.age = 0;
+      killed.push(i);
     }
-  }
+  });
   return killed;
+}
+
+export function mulch(state, bedIndex) {
+  const bed = state.beds[bedIndex];
+  if (bed.mulched) return { ok: false, why: 'already mulched' };
+  if (state.coins >= MULCH_PRICE) {
+    state.coins -= MULCH_PRICE;
+    bed.mulched = true;
+    return { ok: true, paid: 'coins' };
+  }
+  const ids = Object.keys(state.harvest).filter((id) => state.harvest[id] > 0);
+  let total = ids.reduce((s, id) => s + state.harvest[id], 0);
+  if (total < MULCH_UNITS) return { ok: false, why: 'need 5 coins or 2 harvested units' };
+  let need = MULCH_UNITS;
+  for (const id of ids) {
+    const take = Math.min(state.harvest[id], need);
+    state.harvest[id] -= take;
+    need -= take;
+    if (need === 0) break;
+  }
+  bed.mulched = true;
+  return { ok: true, paid: 'harvest' };
 }

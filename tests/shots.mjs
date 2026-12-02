@@ -1,88 +1,84 @@
-// tests/shots.mjs — captures the 4 submission screenshots at exactly
-// 1280x800 JPEG. Run: node tests/shots.mjs
-// The canvas has no border and no page-level hint div (all hints are
-// in-canvas), so the element screenshot should come out exactly 1280x800;
-// the script verifies the size with `file` afterwards and fails loudly
-// if any shot is off.
-// Output: screenshots/1-cover.jpg, 2-almanac.jpg, 3-market.jpg, 4-end.jpg
-import http from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
-import { execSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+// tests/shots.mjs — Playwright smoke + screenshots for Willowmere Garden v3.
+// Serves game/ over a local static server, drives the menu -> play ->
+// almanac -> market -> festival flow, captures 4 screenshots at exactly
+// 1280x800 and verifies their real dimensions with `file`.
+// Run: node tests/shots.mjs
 import { chromium } from 'playwright';
+import { createServer } from 'node:http';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { execSync } from 'node:child_process';
+import { join, dirname, extname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const GAME_DIR = path.join(ROOT, 'game');
-const SHOTS_DIR = path.join(ROOT, 'screenshots');
-fs.mkdirSync(SHOTS_DIR, { recursive: true });
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json' };
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const GAME = join(ROOT, 'game');
+const SHOTS = join(ROOT, 'screenshots');
 
-const server = http.createServer((req, res) => {
-  const url = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-  const file = path.join(GAME_DIR, url === '/' ? 'index.html' : url);
-  fs.readFile(file, (err, data) => {
-    if (err) {
-      res.writeHead(404);
-      res.end();
-      return;
-    }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
-    res.end(data);
-  });
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+
+const server = createServer((req, res) => {
+  const p = join(GAME, decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html');
+  if (!existsSync(p) || !p.startsWith(GAME)) { res.writeHead(404); res.end(); return; }
+  res.writeHead(200, { 'Content-Type': MIME[extname(p)] || 'application/octet-stream' });
+  res.end(readFileSync(p));
 });
-await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const port = server.address().port;
 
 const errors = [];
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
-page.on('console', (m) => {
-  if (m.type() === 'error') errors.push('console.error: ' + m.text());
-});
+page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
 
 await page.goto(`http://127.0.0.1:${port}/index.html`);
-await page.waitForFunction(() => window.__garden !== undefined, null, { timeout: 10000 });
-const canvas = await page.$('#game');
-const snap = (name) => canvas.screenshot({ path: path.join(SHOTS_DIR, name), type: 'jpeg', quality: 88 });
+await page.waitForTimeout(800);
 
-// ---- 1-cover: summer garden, beds at several stages, watering can in hand ----
-await page.evaluate(() => {
-  window.__garden.setScenario('cover');
-  window.__garden.ui.tool = 'water';
-});
-await page.mouse.move(500, 300);
-await new Promise((r) => setTimeout(r, 400));
-await snap('1-cover.jpg');
+// 1. Cover: golden-hour garden, beds at all stages.
+await page.evaluate(() => window.__garden.plantDemo());
+await page.waitForTimeout(600);
+await page.screenshot({ path: join(SHOTS, '1-cover.jpg') });
 
-// ---- 2-almanac: full-screen Soil Report + Seed Codex ----
-await page.evaluate(() => window.__garden.setScenario('almanac'));
-await new Promise((r) => setTimeout(r, 300));
-await snap('2-almanac.jpg');
+// Smoke: click a bed to water it, end the day, open almanac + market.
+await page.mouse.click(300, 170);
+await page.keyboard.press('2');
+await page.mouse.click(300, 170);
+await page.keyboard.press(' ');
+await page.waitForTimeout(400);
+await page.keyboard.press('a');
+await page.waitForTimeout(400);
 
-// ---- 3-market: harvest, preserves, seed shop, festival goals ----
-await page.evaluate(() => window.__garden.setScenario('market'));
-await new Promise((r) => setTimeout(r, 300));
-await snap('3-market.jpg');
+// 2. Almanac: full soil report + seed codex.
+await page.screenshot({ path: join(SHOTS, '2-almanac.jpg') });
+await page.keyboard.press('Escape');
+await page.keyboard.press('m');
+await page.waitForTimeout(400);
 
-// ---- 4-end: Harvest Festival score breakdown ----
-await page.evaluate(() => window.__garden.setScenario('festival'));
-await new Promise((r) => setTimeout(r, 300));
-await snap('4-end.jpg');
+// 3. Market: harvest, preserves, shop, festival goals.
+await page.screenshot({ path: join(SHOTS, '3-market.jpg') });
+await page.keyboard.press('Escape');
+
+// 4. Festival: end-of-year score breakdown at dusk.
+await page.evaluate(() => window.__garden.plantEndgame());
+await page.waitForTimeout(600);
+await page.screenshot({ path: join(SHOTS, '4-end.jpg') });
 
 await browser.close();
 server.close();
+
 if (errors.length) {
-  console.error('SHOTS FAIL — JS errors:\n' + errors.join('\n'));
+  console.error('SMOKE ERRORS:\n' + errors.join('\n'));
   process.exit(1);
 }
-for (const name of ['1-cover.jpg', '2-almanac.jpg', '3-market.jpg', '4-end.jpg']) {
-  const info = execSync(`file ${path.join(SHOTS_DIR, name)}`, { encoding: 'utf8' }).trim();
-  console.log(info);
-  if (!info.includes('1280x800')) {
-    console.error(`SHOTS FAIL — ${name} is not 1280x800`);
-    process.exit(1);
-  }
+console.log('smoke: 0 JS errors');
+
+// Verify real dimensions with `file`.
+let bad = false;
+for (const f of ['1-cover.jpg', '2-almanac.jpg', '3-market.jpg', '4-end.jpg']) {
+  const out = execSync(`file ${join(SHOTS, f)}`, { encoding: 'utf8' }).trim();
+  const ok = out.includes('1280x800');
+  console.log((ok ? 'ok   ' : 'FAIL ') + out);
+  if (!ok) bad = true;
 }
-console.log('SHOTS OK — 4 shots, exact 1280x800, zero JS errors');
+if (bad) process.exit(1);
+console.log('SHOTS OK: 4 screenshots, all exactly 1280x800');

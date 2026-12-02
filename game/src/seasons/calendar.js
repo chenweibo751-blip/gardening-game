@@ -1,33 +1,63 @@
-// The season calendar: 28 days, 4 seasons of 7 days. Every season names
-// its Festival Crop family and its threat, and the calendar shows both
-// three days ahead so the player can plan, not react.
-export const YEAR_DAYS = 28;
+// game/src/seasons/calendar.js — Day advance: growth, drought, frost,
+// aphids, winter stall, well refill. Everything the calendar telegraphs.
+import { seasonOf, TOTAL_DAYS } from '../state.js';
+import { cropById } from '../crops/catalog.js';
+import { fallowTick, clamp } from '../soil/nutrients.js';
+import { refillWell } from '../soil/water.js';
+import { spreadAphids, landAphids } from './pests.js';
+import { applyFrost } from './frost.js';
 
-export const SEASONS = [
-  { id: 'spring', name: 'Spring', days: [1, 7], festival: 'leaf', threat: 'Aphids land on day 3', color: '#8fd694' },
-  { id: 'summer', name: 'Summer', days: [8, 14], festival: 'fruit', threat: 'Drought — well halves', color: '#e8c53a' },
-  { id: 'autumn', name: 'Autumn', days: [15, 21], festival: 'root', threat: 'Frost front from day 17', color: '#d9a066' },
-  { id: 'winter', name: 'Winter', days: [22, 28], festival: 'legume', threat: 'Cold — only hardy crops grow', color: '#9fc3e8' },
-];
-
-export function seasonFor(day) {
-  return SEASONS.find((s) => day >= s.days[0] && day <= s.days[1]) || SEASONS[3];
+// Growth: a crop advances one stage per day if watered (W >= 30) and not
+// infested; summer heat gives a watered crop an extra stage; winter stalls
+// every crop that is not hardy.
+export function growBed(state, bed, rng = Math.random) {
+  if (!bed.crop) { fallowTick(bed); return; }
+  const crop = cropById(bed.crop);
+  if (bed.aphids) return; // infested beds stop growing
+  if (seasonOf(state.day) === 'Winter' && !crop.hardy) return; // winter stall
+  if (bed.w < 30) return; // thirsty soil does not grow
+  bed.age += 1;
+  if (seasonOf(state.day) === 'Summer') bed.age += 1; // summer heat: extra stage
+  bed.w = clamp(bed.w - 20, 0, 100);
+  const stages = Math.min(3, Math.ceil((bed.age / crop.days) * 4));
+  bed.stage = Math.max(bed.stage, stages);
+  if (bed.age >= crop.days) bed.stage = 3;
 }
 
-export function seasonIndex(day) {
-  return SEASONS.indexOf(seasonFor(day));
+export function endDay(state, rng = Math.random) {
+  if (state.over) return { ok: false };
+  const events = [];
+  state.beds.forEach((bed) => growBed(state, bed, rng));
+  // Aphids: land on day 3, then spread one bed per day.
+  if (state.day === state.aphidDay) {
+    const bed = landAphids(state, rng);
+    events.push({ type: 'aphids', bed });
+  } else if (state.day > state.aphidDay) {
+    spreadAphids(state, rng);
+  }
+  // Frost front.
+  const killed = applyFrost(state);
+  if (killed.length) events.push({ type: 'frost', beds: killed });
+  state.day += 1;
+  if (state.day > TOTAL_DAYS) {
+    state.day = TOTAL_DAYS;
+    state.over = true;
+    return { ok: true, over: true, events };
+  }
+  refillWell(state);
+  return { ok: true, events };
 }
 
-export function festivalFamily(day) {
-  return seasonFor(day).festival;
+export function daysLeft(state) {
+  return TOTAL_DAYS - state.day;
 }
 
-// What the calendar warns about in the next 3 days, for the HUD.
-export function upcomingThreats(day) {
-  const out = [];
-  if (day <= 3) out.push({ day: 3, text: 'APHIDS LAND' });
-  if (day >= 8 && day <= 14) out.push({ day, text: 'DROUGHT: WELL 7' });
-  if (day >= 15 && day < 17) out.push({ day: 17, text: 'FROST FRONT' });
-  if (day >= 22) out.push({ day, text: 'COLD: HARDY ONLY' });
-  return out;
+export function threatWarnings(state) {
+  const warns = [];
+  if (state.day <= state.aphidDay) warns.push('APHIDS LAND DAY ' + state.aphidDay);
+  const frostIn = state.frostStartDay - state.day;
+  if (frostIn > 0 && frostIn <= 3) warns.push('FROST IN ' + frostIn + ' DAYS');
+  if (seasonOf(state.day) === 'Summer') warns.push('DROUGHT — WELL HALVED');
+  if (seasonOf(state.day) === 'Winter') warns.push('WINTER — ONLY HARDY CROPS GROW');
+  return warns;
 }

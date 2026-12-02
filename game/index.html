@@ -4,13 +4,14 @@
 <meta charset="utf-8">
 <title>Willowmere Garden — The Living Soil</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #1d2b1f; height: 100%; }
+  html, body { margin: 0; padding: 0; background: #2a2016; height: 100%; }
   body { display: flex; align-items: center; justify-content: center; }
-  canvas { display: block; width: 1280px; height: 800px; border: 0; }
+  #wrap { width: 1280px; height: 800px; }
+  canvas { display: block; width: 1280px; height: 800px; background: #1c2a1a; }
 </style>
 </head>
 <body>
-<canvas id="game" width="1280" height="800"></canvas>
+<div id="wrap"><canvas id="game" width="1280" height="800"></canvas></div>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

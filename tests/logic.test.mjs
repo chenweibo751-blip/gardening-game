@@ -1,318 +1,210 @@
-// Logic tests for Willowmere Garden v2. Run: node tests/logic.test.mjs
-import { strict as assert } from 'node:assert';
-import { CROP_BY_ID, growthStage } from '../game/src/crops/catalog.js';
-import { createBeds, plantBed, harvestBed, isMature, overnightBeds } from '../game/src/crops/beds.js';
-import { rotationMultiplier, harvestYield, compostBed, averageNutrients, plantNutrientCost } from '../game/src/soil/nutrients.js';
-import { wellBudget, moistureDecay, waterBed, compostTea } from '../game/src/soil/water.js';
-import { seasonFor, festivalFamily, YEAR_DAYS } from '../game/src/seasons/calendar.js';
-import { frostRowFor, frostEta, applyFrost } from '../game/src/seasons/frost.js';
-import { spawnAphids, spreadAphids, clearAphids, LADYBUG_COST } from '../game/src/seasons/pests.js';
-import { buySeed, sellPrice, sellHarvest, brewPreserve, sellJar, buyMulch, compostFromHarvest } from '../game/src/market/economy.js';
-import { makeGoals, goalProgress, checkGoals, finalScore } from '../game/src/market/festival.js';
-import { makeRng } from '../game/src/util/rng.js';
+// tests/logic.test.mjs — pure-logic tests for Willowmere Garden v3.
+// Run: node tests/logic.test.mjs
+import { newGame, seasonOf, wellBudgetFor, festivalFamilyFor, avgN } from '../game/src/state.js';
+import { cropById } from '../game/src/crops/catalog.js';
+import { rotationMultiplier, yieldFor, plant, harvest, water, compost, brewTea } from '../game/src/soil/nutrients.js';
+import { refillWell, makePreserves } from '../game/src/soil/water.js';
+import { landAphids, spreadAphids, clearAphids } from '../game/src/seasons/pests.js';
+import { frostRowFor, applyFrost, mulch } from '../game/src/seasons/frost.js';
+import { endDay, growBed } from '../game/src/seasons/calendar.js';
+import { buySeed, sellHarvest, sellJar, jarPriceFor } from '../game/src/market/economy.js';
+import { goalStatus, finalScore } from '../game/src/market/festival.js';
 
-let passed = 0;
-function test(name, fn) {
-  try {
-    fn();
-    passed += 1;
-    console.log('ok  ' + name);
-  } catch (e) {
-    console.error('FAIL ' + name + ': ' + e.message);
-    process.exitCode = 1;
-  }
+let pass = 0, fail = 0;
+function t(name, cond) {
+  if (cond) { pass++; console.log('ok   ' + name); }
+  else { fail++; console.log('FAIL ' + name); }
+}
+const rng = () => 0.5; // deterministic for tests
+
+// --- seasons / well ---
+t('season of day 1 is Spring', seasonOf(1) === 'Spring');
+t('season of day 8 is Summer', seasonOf(8) === 'Summer');
+t('season of day 15 is Autumn', seasonOf(15) === 'Autumn');
+t('season of day 22 is Winter', seasonOf(22) === 'Winter');
+t('well budget spring 14', wellBudgetFor(3) === 14);
+t('well budget summer 7 (drought halves)', wellBudgetFor(10) === 7);
+t('well budget autumn 10', wellBudgetFor(18) === 10);
+t('well budget winter 8', wellBudgetFor(25) === 8);
+t('festival family spring is Leaf', festivalFamilyFor(2) === 'Leaf');
+t('festival family summer is Fruit', festivalFamilyFor(9) === 'Fruit');
+
+// --- rotation ---
+{
+  const s = newGame();
+  const bed = s.beds[0];
+  bed.lastFamily = 'Leaf';
+  t('rotation x1.25 for a different family', rotationMultiplier(bed, cropById('carrot')) === 1.25);
+  t('rotation x0.5 for the same family', rotationMultiplier(bed, cropById('lettuce')) === 0.5);
+  t('rotation x1 with no last crop', rotationMultiplier({ lastFamily: null }, cropById('lettuce')) === 1);
 }
 
-function testState(day = 1) {
-  return {
-    day,
-    coins: 100,
-    jars: 0,
-    well: wellBudget(day),
-    wellMax: wellBudget(day),
-    seeds: { lettuce: 5, carrot: 5, pea: 5, tomato: 5, pumpkin: 5, kale: 5, turnip: 5, lentil: 5 },
-    harvest: {},
-    beds: createBeds(),
-    goals: makeGoals(),
-    festivalFamily: festivalFamily(day),
-    stats: { harvested: 0, festivalHarvests: 0, jarsBrewed: 0, earned: 0 },
-    floats: [],
-    log: [],
-    rng: makeRng(7),
-    over: false,
-  };
+// --- planting costs / legume gives back ---
+{
+  const s = newGame();
+  const bed = s.beds[0]; bed.n = 80;
+  const r = plant(s, bed, cropById('tomato'), rng);
+  t('fruit planting costs 25 N', r.ok && bed.n === 55);
+  const s2 = newGame();
+  const b2 = s2.beds[0]; b2.n = 50;
+  plant(s2, b2, cropById('pea'), rng);
+  t('legume planting gives 10 N', b2.n === 60);
+  const s3 = newGame();
+  const b3 = s3.beds[0]; b3.n = 5;
+  t('too-poor soil refuses fruit', plant(s3, b3, cropById('tomato'), rng).ok === false);
 }
 
-// ---- soil memory / rotation ----
-test('fresh soil pays rotation x1.25', () => {
-  const bed = createBeds()[0];
-  assert.equal(rotationMultiplier(bed, 'lettuce'), 1.25);
-});
-test('same family again pays x0.5', () => {
-  const bed = createBeds()[0];
-  bed.lastFamily = 'leaf';
-  assert.equal(rotationMultiplier(bed, 'lettuce'), 0.5);
-});
-test('different family pays x1.25', () => {
-  const bed = createBeds()[0];
-  bed.lastFamily = 'leaf';
-  assert.equal(rotationMultiplier(bed, 'carrot'), 1.25);
-});
-test('legumes GIVE nutrients (cost -10)', () => {
-  assert.equal(plantNutrientCost('pea'), -10);
-  assert.equal(plantNutrientCost('tomato'), 25);
-});
-test('planting a legume raises bed N', () => {
-  const s = testState();
-  s.beds[0].n = 50;
-  assert.equal(plantBed(s, 0, 'pea'), null);
-  assert.equal(s.beds[0].n, 60);
-});
-test('planting fruit on poor soil is refused', () => {
-  const s = testState();
-  s.beds[0].n = 10;
-  assert.match(plantBed(s, 0, 'tomato'), /too poor/);
-});
-test('planting without seeds is refused', () => {
-  const s = testState();
-  s.seeds.lettuce = 0;
-  assert.match(plantBed(s, 0, 'lettuce'), /No .* seeds/);
-});
-test('yield scales with soil N and halves when infested', () => {
-  const rich = createBeds()[0];
-  rich.n = 100;
-  const poor = createBeds()[0];
-  poor.n = 0;
-  assert.ok(harvestYield(CROP_BY_ID.carrot, rich) > harvestYield(CROP_BY_ID.carrot, poor));
-  const sick = createBeds()[0];
-  sick.n = 100;
-  sick.infested = true;
-  assert.equal(harvestYield(CROP_BY_ID.carrot, sick), Math.round(harvestYield(CROP_BY_ID.carrot, rich) / 2));
-});
-test('compost adds +30 N', () => {
-  const bed = createBeds()[0];
-  bed.n = 40;
-  compostBed(bed);
-  assert.equal(bed.n, 70);
-});
+// --- yield scales with N and rotation ---
+{
+  const s = newGame();
+  const bed = s.beds[0]; bed.n = 100; bed.lastFamily = 'Root';
+  const y = yieldFor(bed, cropById('lettuce'));
+  t('rich soil + rotation pays more than base', y > cropById('lettuce').yield);
+  const b2 = s.beds[1]; b2.n = 0; b2.lastFamily = 'Leaf';
+  const y2 = yieldFor(b2, cropById('lettuce'));
+  t('poor soil + same family pays less than base', y2 < cropById('lettuce').yield);
+}
 
-// ---- water ----
-test('well budget by season: spring 14, summer 7, autumn 10, winter 8', () => {
-  assert.equal(wellBudget(1), 14);
-  assert.equal(wellBudget(8), 7);
-  assert.equal(wellBudget(15), 10);
-  assert.equal(wellBudget(22), 8);
-});
-test('watering costs 1 well unit and adds 40 moisture', () => {
-  const s = testState();
-  const before = s.well;
-  const res = waterBed(s, s.beds[0]);
-  assert.equal(res.ok, true);
-  assert.equal(s.well, before - 1);
-  assert.equal(s.beds[0].w, 90);
-});
-test('empty well refuses watering', () => {
-  const s = testState();
-  s.well = 0;
-  assert.equal(waterBed(s, s.beds[0]).ok, false);
-});
-test('overwatering leaches 10 N', () => {
-  const s = testState();
-  s.beds[0].w = 95;
-  s.beds[0].n = 60;
-  const res = waterBed(s, s.beds[0]);
-  assert.equal(res.leached, true);
-  assert.equal(s.beds[0].n, 50);
-});
-test('compost tea costs 1 well for +15 N', () => {
-  const s = testState();
-  s.beds[0].n = 40;
-  assert.equal(compostTea(s, s.beds[0]), true);
-  assert.equal(s.beds[0].n, 55);
-  assert.equal(s.well, wellBudget(1) - 1);
-});
-test('moisture decay: summer 40, spring 15', () => {
-  assert.equal(moistureDecay(8), 40);
-  assert.equal(moistureDecay(1), 15);
-});
+// --- overwatering leaches ---
+{
+  const s = newGame();
+  const bed = s.beds[0]; bed.w = 95; bed.n = 60;
+  const r = water(bed);
+  t('watering soaked soil leaches 10 N', r.leached && bed.n === 50);
+  const b2 = s.beds[1]; b2.w = 40; b2.n = 60;
+  const r2 = water(b2);
+  t('normal watering adds 40 W, no leach', !r2.leached && b2.w === 80);
+}
 
-// ---- seasons / threats ----
-test('season boundaries and festival families', () => {
-  assert.equal(seasonFor(1).id, 'spring');
-  assert.equal(seasonFor(7).id, 'spring');
-  assert.equal(seasonFor(8).id, 'summer');
-  assert.equal(seasonFor(15).id, 'autumn');
-  assert.equal(seasonFor(22).id, 'winter');
-  assert.equal(festivalFamily(1), 'leaf');
-  assert.equal(festivalFamily(8), 'fruit');
-  assert.equal(festivalFamily(15), 'root');
-  assert.equal(festivalFamily(22), 'legume');
-  assert.equal(YEAR_DAYS, 28);
-});
-test('frost row advances one row a day from day 17', () => {
-  assert.equal(frostRowFor(16), -1);
-  assert.equal(frostRowFor(17), 0);
-  assert.equal(frostRowFor(18), 1);
-  assert.equal(frostRowFor(20), 3);
-  assert.equal(frostEta(15, 0), 2);
-});
-test('frost kills unprotected crops, mulch protects', () => {
-  const s = testState(17);
-  s.beds[0].crop = { id: 'lettuce', plantedDay: 16 };
-  s.beds[1].crop = { id: 'lettuce', plantedDay: 16 };
-  s.beds[1].mulched = true;
+// --- compost ---
+{
+  const s = newGame();
+  s.harvest = { carrot: 2, lettuce: 1 };
+  const bed = s.beds[0]; bed.n = 40;
+  const r = compost(s, bed);
+  t('compost 3 units -> +30 N', r.ok && bed.n === 70);
+  t('compost spends the units', (s.harvest.carrot || 0) + (s.harvest.lettuce || 0) === 0);
+  const s2 = newGame();
+  t('compost with too little fails', compost(s2, s2.beds[0]).ok === false);
+}
+
+// --- compost tea ---
+{
+  const s = newGame();
+  const bed = s.beds[0]; bed.n = 50;
+  brewTea(bed);
+  t('compost tea +15 N', bed.n === 65);
+}
+
+// --- well refill / preserves ---
+{
+  const s = newGame();
+  s.day = 10; s.well = 0;
+  refillWell(s);
+  t('well refills to summer budget 7', s.well === 7);
+  const s2 = newGame();
+  s2.harvest = { carrot: 3 };
+  const r = makePreserves(s2);
+  t('3 units -> 1 jar', r.ok && s2.jars === 1);
+  t('preserves count toward the jar goal', s2.goals.jarsBrewed === 1);
+}
+
+// --- growth: needs water, aphids stop it, winter stalls ---
+{
+  const s = newGame();
+  const bed = s.beds[0];
+  plant(s, bed, cropById('lettuce'), rng);
+  bed.w = 80;
+  growBed(s, bed, rng);
+  t('watered crop grows a stage', bed.stage >= 1);
+  const s2 = newGame();
+  const b2 = s2.beds[0];
+  plant(s2, b2, cropById('lettuce'), rng);
+  b2.w = 80; b2.aphids = true;
+  growBed(s2, b2, rng);
+  t('aphids stop growth', b2.stage === 0);
+  const s3 = newGame(); s3.day = 24;
+  const b3 = s3.beds[0];
+  plant(s3, b3, cropById('tomato'), rng);
+  b3.w = 80;
+  growBed(s3, b3, rng);
+  t('winter stalls non-hardy crops', b3.stage === 0);
+  const b4 = s3.beds[1];
+  plant(s3, b4, cropById('kale'), rng);
+  b4.w = 80;
+  growBed(s3, b4, rng);
+  t('winter lets hardy crops grow', b4.stage >= 1);
+}
+
+// --- aphids land day 3 and spread ---
+{
+  const s = newGame();
+  const bed = landAphids(s, rng);
+  t('aphids land on a bed', s.beds[bed].aphids === true);
+  const before = s.beds.filter((b) => b.aphids).length;
+  spreadAphids(s, rng);
+  t('aphids spread to a neighbour', s.beds.filter((b) => b.aphids).length > before);
+  s.coins = 20;
+  const r = clearAphids(s, bed);
+  t('ladybug clears aphids for 15 coins', r.ok && s.coins === 5 && !s.beds[bed].aphids);
+}
+
+// --- frost front ---
+{
+  t('no frost before day 17', frostRowFor(16) === -1);
+  t('frost starts row 0 on day 17', frostRowFor(17) === 0);
+  t('frost reaches row 2 on day 19', frostRowFor(19) === 2);
+  const s = newGame(); s.day = 17;
+  plant(s, s.beds[0], cropById('lettuce'), rng); // row 0
+  plant(s, s.beds[8], cropById('lettuce'), rng); // row 2
   const killed = applyFrost(s);
-  assert.equal(killed.length, 1);
-  assert.equal(s.beds[0].crop, null);
-  assert.ok(s.beds[1].crop);
-});
-test('aphids spawn and spread to an adjacent bed', () => {
-  const s = testState(3);
-  const idx = spawnAphids(s, s.rng);
-  assert.equal(s.beds[idx].infested, true);
-  const hit = spreadAphids(s, s.rng);
-  assert.equal(hit.length, 1);
-  assert.equal(s.beds[hit[0]].infested, true);
-});
-test('ladybug clears aphids for 15 coins', () => {
-  const s = testState(3);
-  s.beds[2].infested = true;
-  assert.equal(clearAphids(s, 2), true);
-  assert.equal(s.coins, 100 - LADYBUG_COST);
-  assert.equal(s.beds[2].infested, false);
-});
+  t('frost kills unprotected crops in its row', killed.includes(0) && !killed.includes(8));
+  const s2 = newGame(); s2.day = 17; s2.coins = 10;
+  plant(s2, s2.beds[0], cropById('lettuce'), rng);
+  mulch(s2, 0);
+  const killed2 = applyFrost(s2);
+  t('mulch shields a bed from frost', !killed2.includes(0));
+}
 
-// ---- economy ----
-test('festival-family crops sell double in their season', () => {
-  const s = testState(1); // spring: leaf x2
-  assert.equal(sellPrice(s, 'lettuce'), 8);
-  assert.equal(sellPrice(s, 'carrot'), 5);
-});
-test('selling harvest pays coins and removes units', () => {
-  const s = testState(1);
-  s.harvest.lettuce = 4;
-  assert.equal(sellHarvest(s, 'lettuce', 4), 32);
-  assert.equal(s.coins, 132);
-  assert.equal(s.harvest.lettuce, 0);
-});
-test('brewing preserves needs 3 units and makes 1 jar', () => {
-  const s = testState();
-  s.harvest.carrot = 2;
-  assert.equal(brewPreserve(s, 'carrot'), false);
-  s.harvest.carrot = 3;
-  assert.equal(brewPreserve(s, 'carrot'), true);
-  assert.equal(s.jars, 1);
-  assert.equal(s.harvest.carrot, 0);
-});
-test('jars sell 12, 24 in Festival week', () => {
-  const s = testState(10);
-  s.jars = 1;
-  assert.equal(sellJar(s), 12);
-  const w = testState(25);
-  w.jars = 1;
-  assert.equal(sellJar(w), 24);
-});
-test('mulch can be bought with coins or 2 harvested units', () => {
-  const s = testState();
-  assert.equal(buyMulch(s, 0), true);
-  assert.equal(s.coins, 95);
-  const t = testState();
-  t.coins = 0;
-  t.harvest.carrot = 2;
-  assert.equal(buyMulch(t, 0), true);
-  assert.equal(t.harvest.carrot, 0);
-});
-test('compost from harvest needs 3 units and adds 30 N', () => {
-  const s = testState();
-  s.beds[3].n = 20;
-  s.harvest.lettuce = 3;
-  assert.equal(compostFromHarvest(s, 'lettuce', 3), true);
-  assert.equal(s.beds[3].n, 50);
-});
-test('buying seeds costs coins and adds a seed', () => {
-  const s = testState();
-  s.seeds.pumpkin = 0;
-  assert.equal(buySeed(s, 'pumpkin'), true);
-  assert.equal(s.coins, 92);
-  assert.equal(s.seeds.pumpkin, 1);
-});
+// --- market: festival x2, jars ---
+{
+  const s = newGame(); s.day = 2; // Spring: Leaf is the festival family
+  s.harvest = { lettuce: 2, carrot: 1 };
+  const r = sellHarvest(s, 'lettuce', 1);
+  t('festival-family crop sells x2 in season', r.ok && r.earned === 8);
+  const r2 = sellHarvest(s, 'carrot', 1);
+  t('other families sell at base price', r2.ok && r2.earned === 5);
+  const s2 = newGame(); s2.day = 24; s2.jars = 1;
+  const r3 = sellJar(s2);
+  t('jars sell double in festival week', r3.ok && r3.earned === 24);
+  t('jar price is 12 outside festival week', jarPriceFor(5) === 12);
+  const s3 = newGame(); s3.coins = 3;
+  t('buying a seed spends coins', buySeed(s3, 'carrot').ok && s3.coins === 0 && s3.seeds.carrot === 4);
+}
 
-// ---- growth / overnight ----
-test('growth stages follow the crop schedule', () => {
-  assert.equal(growthStage(CROP_BY_ID.lettuce, 0), 0);
-  assert.equal(growthStage(CROP_BY_ID.lettuce, 1), 1);
-  assert.equal(growthStage(CROP_BY_ID.lettuce, 2), 2);
-  assert.equal(growthStage(CROP_BY_ID.pumpkin, 3), 1);
-  assert.equal(growthStage(CROP_BY_ID.pumpkin, 6), 2);
-});
-test('overnight: wet crops grow, dry crops stall, empty beds fallow', () => {
-  const s = testState(2);
-  s.beds[0].crop = { id: 'carrot', plantedDay: 1 };
-  s.beds[0].w = 80;
-  s.beds[0].grown = 0;
-  s.beds[1].w = 10; // dry, no crop
-  s.beds[1].n = 40;
-  overnightBeds(s);
-  assert.equal(s.beds[0].grown, 1);
-  assert.equal(s.beds[1].n, 45); // fallow +5
-});
-test('overnight: infested beds do not grow', () => {
-  const s = testState(4);
-  s.beds[0].crop = { id: 'carrot', plantedDay: 3 };
-  s.beds[0].w = 80;
-  s.beds[0].infested = true;
-  overnightBeds(s);
-  assert.equal(s.beds[0].grown, 0);
-});
-test('overnight: winter stalls non-hardy crops but not hardy ones', () => {
-  const s = testState(23);
-  s.beds[0].crop = { id: 'tomato', plantedDay: 22 };
-  s.beds[0].w = 80;
-  s.beds[1].crop = { id: 'kale', plantedDay: 22 };
-  s.beds[1].w = 80;
-  overnightBeds(s);
-  assert.equal(s.beds[0].grown, 0);
-  assert.equal(s.beds[1].grown, 1);
-});
-test('harvest only when mature, and records the family', () => {
-  const s = testState();
-  s.beds[0].crop = { id: 'lettuce', plantedDay: 1 };
-  s.beds[0].grown = 1;
-  assert.equal(harvestBed(s, 0), 0);
-  s.beds[0].grown = 2;
-  const n = harvestBed(s, 0);
-  assert.ok(n >= 1);
-  assert.equal(s.beds[0].crop, null);
-  assert.equal(s.beds[0].lastFamily, 'leaf');
-  assert.equal(isMature(s.beds[0]), false);
-});
-
-// ---- festival ----
-test('festival goals track progress and complete', () => {
-  const s = testState();
-  s.stats.festivalHarvests = 10;
-  s.stats.jarsBrewed = 5;
-  checkGoals(s);
-  assert.equal(s.goals[0].done, true);
-  assert.equal(s.goals[2].done, true);
-  assert.equal(s.goals[1].done, false);
-  assert.match(goalProgress(s, s.goals[0]), /10 \/ 10/);
-});
-test('final score is coins + jars x12 + avgN x5 + goals x500', () => {
-  const s = testState(28);
-  s.coins = 100;
-  s.jars = 2;
-  for (const b of s.beds) b.n = 60;
-  s.goals[0].done = true;
+// --- festival goals and final score ---
+{
+  const s = newGame();
+  s.goals.festivalHarvest = 10;
+  s.goals.jarsBrewed = 5;
+  s.beds.forEach((b) => { b.n = 70; });
+  s.coins = 100; s.jars = 2;
+  const goals = goalStatus(s);
+  t('all three goals read done', goals.every((g) => g.done));
   const score = finalScore(s);
-  assert.equal(score.total, 100 + 24 + 300 + 500);
-  assert.equal(score.parts.length, 4);
-});
-test('average nutrients across beds', () => {
-  const beds = createBeds();
-  beds[0].n = 100;
-  beds[1].n = 0;
-  assert.equal(averageNutrients(beds), Math.round((100 + 14 * 70) / 16));
-});
+  t('final score = coins + jars*12 + avgN*5 + goals*500',
+    score.total === 100 + 24 + 350 + 1500);
+}
 
-console.log(`\n${passed} logic tests passed`);
+// --- end of day / game end ---
+{
+  const s = newGame(); s.day = 28;
+  const r = endDay(s, rng);
+  t('day 28 ends the game', r.over === true && s.over === true);
+  const s2 = newGame(); s2.day = 2;
+  endDay(s2, rng);
+  t('a normal day advances and refills the well', s2.day === 3 && s2.well === 14);
+}
+
+console.log('\n' + pass + ' passed, ' + fail + ' failed');
+process.exit(fail ? 1 : 0);

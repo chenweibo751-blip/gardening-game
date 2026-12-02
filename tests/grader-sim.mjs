@@ -11,7 +11,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SIM = '/tmp/gradersim-garden2';
+const SIM = '/tmp/gradersim-garden3';
 const BOT = path.join(SIM, 'bot');
 const OUT = path.join(SIM, 'output');
 const CWD = path.join(SIM, 'empty-cwd');
@@ -80,9 +80,8 @@ try {
 if (!controlFailed) fail('negative control passed — the sim would NOT catch the rmSync bug');
 
 // ---- run 1 ----
-let out1;
 try {
-  out1 = runAsNobody();
+  runAsNobody();
 } catch (e) {
   console.error('run 1 stderr:', e.stderr);
   fail('run 1 exited ' + e.status);
@@ -95,9 +94,8 @@ console.log('run 1 dossier.json:', dossier1.length, 'bytes');
 const dossier1sha = sha(path.join(OUT, 'dossier.json'));
 
 // ---- run 2 (same /output: the copies from run 1 must be clearable) ----
-let out2;
 try {
-  out2 = runAsNobody();
+  runAsNobody();
 } catch (e) {
   console.error('run 2 stderr:', e.stderr);
   fail('run 2 exited ' + e.status + ' (second run into the same /output)');
