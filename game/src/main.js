@@ -1,279 +1,235 @@
-// Willowmere Garden — main loop, state machine, clicks, render.
-// Classic script: loads after settings, rng, logic, audio, input, plants,
-// world and hud, and wires them together.
-(function () {
-  const canvas = document.getElementById('game');
-  const ctx = canvas.getContext('2d');
-  canvas.width = WG.CANVAS_W;
-  canvas.height = WG.CANVAS_H;
+// Willowmere Garden v2 — boot, game loop, day advance and the debug API
+// the screenshot script drives (window.__garden).
+import { CROP_BY_ID } from './crops/catalog.js';
+import { createBeds, overnightBeds } from './crops/beds.js';
+import { wellBudget } from './soil/water.js';
+import { festivalFamily, seasonFor, YEAR_DAYS } from './seasons/calendar.js';
+import { applyFrost } from './seasons/frost.js';
+import { spawnAphids, spreadAphids, APHID_START_DAY } from './seasons/pests.js';
+import { makeGoals, checkGoals } from './market/festival.js';
+import { makeRng } from './util/rng.js';
+import { drawPlay } from './render/garden.js';
+import { drawAlmanac } from './ui/almanac.js';
+import { drawMarket, drawFestival } from './ui/market.js';
+import { attachInput } from './ui/input.js';
+import { blip, toggleMute } from './audio/synth.js';
 
-  const rand = WG_RNG.mulberry32(20261202);
-  const layout = WGHUD.computeLayout();
-  const ambient = WGWorld.makeParticles(WG_RNG.mulberry32(77), 28);
-
-  const game = {
-    state: WGLogic.newGame(20261202),
-    mode: 'menu', // menu | play | pause | end
-    mouse: { x: -1, y: -1 },
-    hoverPlot: -1,
+export function createState(seed = 20261202) {
+  const rng = makeRng(seed);
+  const state = {
+    day: 1,
+    coins: 40,
+    jars: 0,
+    well: wellBudget(1),
+    wellMax: wellBudget(1),
+    seeds: { lettuce: 3, carrot: 2, pea: 2, tomato: 1 },
+    harvest: {},
+    beds: createBeds(),
+    goals: makeGoals(),
+    festivalFamily: festivalFamily(1),
+    stats: { harvested: 0, festivalHarvests: 0, jarsBrewed: 0, earned: 0 },
     floats: [],
-    time: 0,
-    watering: false,
-    rand: rand,
+    log: [],
+    rng,
+    over: false,
   };
+  return state;
+}
 
-  function plotRect(i) {
-    const g = WG.GARDEN;
-    const col = i % g.cols;
-    const row = Math.floor(i / g.cols);
-    return {
-      x: g.x + col * (g.cell + g.gap),
-      y: g.y + row * (g.cell + g.gap),
-      w: g.cell,
-      h: g.cell,
-    };
+function addFloat(state, x, y, text, color) {
+  state.floats.push({ x, y, text, color: color || '#fff8c9', born: performance.now() });
+  if (state.floats.length > 24) state.floats.shift();
+}
+
+function say(state, msg) {
+  state.log.push(msg);
+  if (state.log.length > 5) state.log.shift();
+}
+
+// Advance one day: the overnight step, then the new day's threats.
+export function endDay(state) {
+  if (state.over) return;
+  state.day += 1;
+  if (state.day > YEAR_DAYS) {
+    state.over = true;
+    checkGoals(state);
+    blip('day');
+    return;
   }
-
-  function plotAt(x, y) {
-    for (let i = 0; i < game.state.plots.length; i++) {
-      const r = plotRect(i);
-      if (WGHUD.inRect(r, x, y)) return i;
-    }
-    return -1;
+  state.wellMax = wellBudget(state.day);
+  state.well = state.wellMax;
+  state.festivalFamily = festivalFamily(state.day);
+  overnightBeds(state);
+  // Aphids land on day 3, then spread one bed a day.
+  if (state.day === APHID_START_DAY) {
+    const idx = spawnAphids(state, state.rng);
+    say(state, `Aphids landed on bed ${idx + 1} — they spread tomorrow`);
+  } else if (state.day > APHID_START_DAY) {
+    const hit = spreadAphids(state, state.rng);
+    if (hit.length) say(state, `Aphids spread to bed ${hit[0] + 1}`);
   }
-
-  function addFloat(x, y, text, color) {
-    game.floats.push({ x: x, y: y, text: text, color: color || '#fff', life: 1 });
-    if (game.floats.length > 12) game.floats.shift();
+  // Frost kills unprotected crops in the frosted row.
+  const killed = applyFrost(state);
+  for (const k of killed) {
+    const r = Math.floor(k.bed / 4);
+    const c = k.bed % 4;
+    addFloat(state, 200 + c * 210 + 95, 104 + r * 148 + 66, `FROST KILLED ${CROP_BY_ID[k.crop].name.toUpperCase()}`, '#9fc3e8');
+    say(state, `Frost killed the ${CROP_BY_ID[k.crop].name} in bed ${k.bed + 1}`);
   }
+  checkGoals(state);
+  blip('day');
+}
 
-  function startGame() {
-    game.state = WGLogic.newGame(20261202);
-    game.mode = 'play';
-    game.floats = [];
-    WGAudio.day();
-  }
+// ---- menu screen ----
+function drawMenu(ctx) {
+  ctx.fillStyle = '#1d2b1f';
+  ctx.fillRect(0, 0, 1280, 800);
+  ctx.fillStyle = '#e8c53a';
+  ctx.font = 'bold 52px monospace';
+  ctx.fillText('WILLOWMERE GARDEN', 300, 220);
+  ctx.fillStyle = '#f4ecd8';
+  ctx.font = 'bold 24px monospace';
+  ctx.fillText('— THE LIVING SOIL —', 480, 270);
+  ctx.font = '17px monospace';
+  ctx.fillStyle = '#c9d6b8';
+  const lines = [
+    '28 days. 4 seasons. 16 beds that remember everything.',
+    'Soil has memory: rotate families or yields collapse.',
+    'One well a day: water, compost tea, or preserves — choose.',
+    'Aphids spread. Frost advances. The Festival pays the patient.',
+    '',
+    'Click to plant · 1–6 tools · Space ends the day · A almanac · M market',
+  ];
+  lines.forEach((l, i) => ctx.fillText(l, 330, 340 + i * 32));
+  ctx.fillStyle = '#fff8c9';
+  ctx.font = 'bold 20px monospace';
+  ctx.fillText('CLICK TO START', 540, 600);
+}
 
-  function endDay() {
-    if (game.mode !== 'play' || game.state.over) return;
-    const res = WGLogic.endDay(game.state, game.rand);
-    if (!res.ok) return;
-    WGAudio.day();
-    if (res.weather === 'rain') WGAudio.rain();
-    const s = game.state;
-    if (s.over) {
-      game.mode = 'end';
-      if (s.won) WGAudio.coin();
-      return;
-    }
-    const ev = res.events;
-    if (ev.wilted > 0) addFloat(640, 200, ev.wilted + ' crop(s) wilted — no water!', '#e2574c');
-    else if (ev.matured > 0) addFloat(640, 200, ev.matured + ' crop(s) ripe! Pick them!', '#ffd94a');
-    else if (res.weather === 'rain') addFloat(640, 200, 'Rain! Every bed watered, can refilled.', '#7fb3e8');
-  }
+// ---- screenshot scenarios (deterministic states for the dossier) ----
+function scenarioCover(state) {
+  state.day = 10;
+  state.coins = 124;
+  state.jars = 2;
+  state.well = 3;
+  state.wellMax = 7;
+  state.festivalFamily = 'fruit';
+  state.seeds = { lettuce: 2, cabbage: 1, kale: 1, carrot: 3, turnip: 1, beet: 2, tomato: 2, pumpkin: 1, pepper: 2, pea: 3, bean: 1, lentil: 2 };
+  state.harvest = { lettuce: 4, carrot: 6, tomato: 3 };
+  const plant = (i, id, grown, n, w) => {
+    const b = state.beds[i];
+    b.crop = { id, plantedDay: state.day - grown };
+    b.grown = grown;
+    b.n = n;
+    b.w = w;
+    b.lastFamily = i % 3 === 0 ? 'leaf' : i % 3 === 1 ? 'root' : 'fruit';
+  };
+  plant(0, 'lettuce', 2, 82, 70);
+  plant(1, 'tomato', 4, 61, 55);
+  plant(2, 'carrot', 3, 74, 80);
+  plant(3, 'pumpkin', 5, 48, 40);
+  plant(4, 'pea', 2, 90, 65);
+  plant(5, 'cabbage', 4, 66, 50);
+  plant(6, 'pepper', 3, 58, 45);
+  plant(7, 'bean', 1, 77, 60);
+  plant(8, 'beet', 4, 52, 35);
+  plant(9, 'kale', 5, 70, 55);
+  plant(10, 'lentil', 2, 85, 75);
+  plant(11, 'turnip', 3, 63, 48);
+  plant(12, 'tomato', 5, 44, 30);
+  plant(13, 'lettuce', 1, 79, 68);
+  plant(14, 'carrot', 2, 71, 52);
+  plant(15, 'pumpkin', 2, 55, 42);
+  state.beds[5].infested = true;
+  state.beds[1].mulched = true;
+  state.stats.harvested = 18;
+  state.stats.festivalHarvests = 6;
+  state.stats.jarsBrewed = 2;
+  state.stats.earned = 86;
+}
 
-  function actOnPlot(i) {
-    const st = game.state;
-    const r = plotRect(i);
-    const cx = r.x + r.w / 2;
-    const cy = r.y + r.h / 2;
-    if (st.tool === WG.TOOLS.HOE) {
-      const res = WGLogic.tillPlot(st, i);
-      if (res.ok) {
-        WGAudio.till();
-        addFloat(cx, r.y + 8, 'Tilled', '#d8c9a8');
-      } else WGAudio.error();
-    } else if (st.tool === WG.TOOLS.CAN) {
-      const res = WGLogic.waterPlot(st, i);
-      if (res.ok) {
-        WGAudio.water();
-        game.watering = true;
-        setTimeout(function () { game.watering = false; }, 350);
-        addFloat(cx, r.y + 8, 'Watered', '#7fb3e8');
-      } else {
-        WGAudio.error();
-        if (res.reason === 'can empty') addFloat(cx, r.y + 8, 'Can is empty — visit the well!', '#e2574c');
-      }
-    } else if (st.tool === WG.TOOLS.HAND) {
-      const p = st.plots[i];
-      if (p.wilted) {
-        const res = WGLogic.clearPlot(st, i);
-        if (res.ok) {
-          WGAudio.till();
-          addFloat(cx, r.y + 8, 'Cleared', '#d8c9a8');
-        }
-      } else {
-        const res = WGLogic.harvestPlot(st, i);
-        if (res.ok) {
-          WGAudio.harvest();
-          const crop = WGLogic.cropById(res.cropId);
-          addFloat(cx, r.y + 8, '+' + crop.name, '#ffd94a');
-        } else WGAudio.error();
-      }
-    } else if (st.tool === 'seed') {
-      const crop = WG.CROPS[st.selectedSeed];
-      const res = WGLogic.plantPlot(st, i, crop.id);
-      if (res.ok) {
-        WGAudio.plant();
-        addFloat(cx, r.y + 8, crop.name + ' sown', '#b5d99a');
-      } else {
-        WGAudio.error();
-        if (res.reason === 'no seeds') addFloat(cx, r.y + 8, 'No ' + crop.name + ' seeds — buy some!', '#e2574c');
-        else if (res.reason === 'till first') addFloat(cx, r.y + 8, 'Hoe the soil first', '#e2574c');
-      }
-    }
-  }
+function scenarioAlmanac(state) {
+  scenarioCover(state);
+  state.day = 17;
+  state.well = 6;
+  state.wellMax = 10;
+  state.festivalFamily = 'root';
+}
 
-  function onClick(x, y) {
-    if (game.mode === 'menu') {
-      startGame();
-      return;
-    }
-    if (game.mode === 'end') {
-      startGame();
-      return;
-    }
-    if (game.mode === 'pause') {
-      game.mode = 'play';
-      return;
-    }
-    const st = game.state;
-    // Top bar.
-    if (WGHUD.inRect(layout.endDay, x, y)) { endDay(); return; }
-    if (WGHUD.inRect(layout.pause, x, y)) { game.mode = 'pause'; return; }
-    if (WGHUD.inRect(layout.mute, x, y)) { WGAudio.toggleMute(); return; }
-    // Tool buttons.
-    for (let i = 0; i < layout.tools.length; i++) {
-      if (WGHUD.inRect(layout.tools[i].rect, x, y)) {
-        st.tool = layout.tools[i].id;
-        WGAudio.plant();
-        return;
-      }
-    }
-    // Seed rows: buy chip vs select.
-    for (let i = 0; i < layout.seeds.length; i++) {
-      const row = layout.seeds[i];
-      if (WGHUD.inRect(row.buyRect, x, y)) {
-        const res = WGLogic.buySeed(st, WG.CROPS[i].id, 1);
-        if (res.ok) WGAudio.coin();
-        else WGAudio.error();
-        return;
-      }
-      if (WGHUD.inRect(row.rect, x, y)) {
-        st.tool = 'seed';
-        st.selectedSeed = i;
-        WGAudio.plant();
-        return;
-      }
-    }
-    // Sell.
-    if (WGHUD.inRect(layout.sell, x, y)) {
-      const res = WGLogic.sellHarvest(st);
-      if (res.ok) {
-        WGAudio.coin();
-        addFloat(1160, 480, '+$' + res.value, '#ffd94a');
-      } else WGAudio.error();
-      return;
-    }
-    // Pond: refill the can.
-    if (WGHUD.inRect(layout.pond, x, y)) {
-      if (st.tool === WG.TOOLS.CAN) {
-        const res = WGLogic.refillCan(st);
-        if (res.ok) {
-          WGAudio.water();
-          addFloat(layout.pond.x + 108, layout.pond.y - 8, 'Can refilled!', '#7fb3e8');
-        } else WGAudio.error();
-      }
-      return;
-    }
-    // Plots.
-    const i = plotAt(x, y);
-    if (i >= 0) actOnPlot(i);
-  }
+function scenarioMarket(state) {
+  scenarioCover(state);
+  state.day = 20;
+  state.coins = 210;
+  state.jars = 3;
+  state.harvest = { lettuce: 8, carrot: 9, tomato: 6, pumpkin: 5, pea: 4, bean: 3 };
+  state.stats.jarsBrewed = 3;
+  state.stats.earned = 164;
+}
 
-  function onMove(x, y) {
-    game.mouse.x = x;
-    game.mouse.y = y;
-    game.hoverPlot = plotAt(x, y);
-  }
+function scenarioFestival(state) {
+  scenarioCover(state);
+  state.day = 28;
+  state.coins = 342;
+  state.jars = 5;
+  state.stats.harvested = 64;
+  state.stats.festivalHarvests = 14;
+  state.stats.jarsBrewed = 5;
+  state.stats.earned = 312;
+  state.goals[0].done = true;
+  state.goals[2].done = true;
+  state.over = true;
+}
 
-  WGInput.attach(canvas, {
-    onClick: onClick,
-    onMove: onMove,
-    onTool: function (t) {
-      if (game.mode === 'play') game.state.tool = t;
-    },
-    onSeedKey: function (i) {
-      if (game.mode === 'play' && i >= 0 && i < 8) {
-        game.state.tool = 'seed';
-        game.state.selectedSeed = i;
-      }
-    },
-    onEndDay: endDay,
-    onPause: function () {
-      if (game.mode === 'play') game.mode = 'pause';
-      else if (game.mode === 'pause') game.mode = 'play';
-    },
-    onMute: function () { WGAudio.toggleMute(); },
-    onConfirm: function () {
-      if (game.mode === 'menu' || game.mode === 'end') startGame();
-    },
-  });
+const SCENARIOS = { cover: scenarioCover, almanac: scenarioAlmanac, market: scenarioMarket, festival: scenarioFestival };
 
-  function render() {
-    const st = game.state;
-    const season = WGLogic.seasonOf(st.day);
-    WGWorld.drawSky(ctx, season, st.weather, game.time);
-    WGWorld.drawGround(ctx, season);
-    WGWorld.drawFence(ctx);
-    WGWorld.drawWillow(ctx, game.time);
-    // Plots.
-    for (let i = 0; i < st.plots.length; i++) {
-      const r = plotRect(i);
-      const p = st.plots[i];
-      const centre = WGWorld.drawPlotSoil(ctx, r.x, r.y, r.w, p, i === game.hoverPlot && game.mode === 'play');
-      if (p.cropId) {
-        const crop = WGLogic.cropById(p.cropId);
-        WGPlants.drawCrop(ctx, crop, p.stage, centre.cx, centre.cy, r.w, game.time, p.wilted);
-      }
-      if (p.wilted) {
-        ctx.fillStyle = 'rgba(60,30,10,0.55)';
-        ctx.font = 'bold 13px system-ui, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText('WILTED', centre.cx, r.y + r.h - 6);
-      }
-    }
-    WGWorld.drawPond(ctx, game.time, season);
-    WGWorld.drawParticles(ctx, ambient, season, st.weather, game.time);
-    // HUD.
-    WGHUD.drawTopBar(ctx, st, layout);
-    WGHUD.drawLeftPanel(ctx, st, layout);
-    WGHUD.drawRightPanel(ctx, st, layout);
-    WGHUD.drawFloats(ctx, game.floats);
-    // Watering can follows the cursor when it is the active tool.
-    if (game.mode === 'play' && st.tool === WG.TOOLS.CAN && game.mouse.x >= 0) {
-      WGHUD.drawCanCursor(ctx, game.mouse.x, game.mouse.y, st.canWater, game.watering);
-    }
-    if (game.mode === 'menu') WGHUD.drawMenu(ctx, st);
-    else if (game.mode === 'pause') WGHUD.drawPause(ctx);
-    else if (game.mode === 'end') WGHUD.drawEnd(ctx, st);
-  }
+// ---- boot ----
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let state = createState();
+const ui = {
+  screen: 'menu',
+  tool: 'seed',
+  seedId: 'lettuce',
+  selectedBed: -1,
+  mouse: null,
+};
 
-  let last = 0;
-  function loop(ts) {
-    const dt = Math.min(0.1, (ts - last) / 1000 || 0);
-    last = ts;
-    game.time += dt;
-    for (let i = game.floats.length - 1; i >= 0; i--) {
-      const f = game.floats[i];
-      f.y -= dt * 28;
-      f.life -= dt * 0.7;
-      if (f.life <= 0) game.floats.splice(i, 1);
-    }
-    render();
-    requestAnimationFrame(loop);
-  }
-  requestAnimationFrame(loop);
+const actions = {
+  endDay: () => {
+    endDay(state);
+    if (state.over) ui.screen = 'festival';
+  },
+  restart: () => {
+    state = createState();
+    ui.screen = 'play';
+    ui.selectedBed = -1;
+  },
+  addFloat: (x, y, text, color) => addFloat(state, x, y, text, color),
+  toggleMute: () => toggleMute(),
+};
 
-  window.__willowmereGame = game;
-})();
+attachInput(canvas, state, ui, actions);
+
+function frame() {
+  if (ui.screen === 'menu') drawMenu(ctx);
+  else if (ui.screen === 'almanac') drawAlmanac(ctx, state);
+  else if (ui.screen === 'market') drawMarket(ctx, state);
+  else if (ui.screen === 'festival') drawFestival(ctx, state);
+  else drawPlay(ctx, state, ui);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+window.__garden = {
+  get state() { return state; },
+  get ui() { return ui; },
+  endDay: () => actions.endDay(),
+  setScreen: (s) => { ui.screen = s; },
+  setScenario: (name) => {
+    state = createState();
+    SCENARIOS[name](state);
+    ui.screen = name === 'cover' ? 'play' : name;
+    ui.selectedBed = 1;
+  },
+  season: () => seasonFor(state.day),
+};

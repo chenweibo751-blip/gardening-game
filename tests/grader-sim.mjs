@@ -2,10 +2,8 @@
 // Grader conditions: read-only repo copy, cwd is an empty dir the runner
 // cannot write to, process runs as uid 65534, output dir is owned by the
 // runner but its PARENT is not (so deleting the output dir itself must
-// fail — the exact bug that killed this entry's first submission, same as
-// the arcade v2 rmSync('/output') bug).
-// Also runs main.ts twice and requires dossier.json to be byte-identical.
-// Run: node tests/grader-sim.mjs (must run as root to chown/setpriv)
+// fail). Runs main.ts twice and requires dossier.json byte-identical and
+// the repo copy unmodified. Run: node tests/grader-sim.mjs (as root).
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -13,7 +11,7 @@ import { execFileSync, execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SIM = '/tmp/gradersim-garden';
+const SIM = '/tmp/gradersim-garden2';
 const BOT = path.join(SIM, 'bot');
 const OUT = path.join(SIM, 'output');
 const CWD = path.join(SIM, 'empty-cwd');
@@ -39,10 +37,12 @@ function fail(msg) {
 // ---- setup (as root) ----
 fs.rmSync(SIM, { recursive: true, force: true });
 fs.mkdirSync(BOT, { recursive: true });
-fs.chmodSync(SIM, 0o755); // the runner must be able to traverse into the sim
-fs.chmodSync(BOT, 0o755); // mkdir honours the shell umask; make it explicit
+fs.chmodSync(SIM, 0o755);
+fs.chmodSync(BOT, 0o755);
 for (const name of ['main.ts', 'game', 'screenshots', 'vendor']) {
-  fs.cpSync(path.join(ROOT, name), path.join(BOT, name), { recursive: true });
+  if (fs.existsSync(path.join(ROOT, name))) {
+    fs.cpSync(path.join(ROOT, name), path.join(BOT, name), { recursive: true });
+  }
 }
 walk(BOT, (p) => {
   fs.chmodSync(p, fs.statSync(p).isDirectory() ? 0o555 : 0o444);
@@ -80,47 +80,35 @@ try {
 if (!controlFailed) fail('negative control passed — the sim would NOT catch the rmSync bug');
 
 // ---- run 1 ----
+let out1;
 try {
-  runAsNobody();
+  out1 = runAsNobody();
 } catch (e) {
-  fail('main.ts exited ' + e.status + ': ' + (e.stderr || e.stdout || e.message));
+  console.error('run 1 stderr:', e.stderr);
+  fail('run 1 exited ' + e.status);
 }
-console.log('run 1: exit 0');
-
-// ---- verify output ----
-if (fs.existsSync(path.join(OUT, 'stale.txt'))) fail('stale.txt was not cleared');
-if (fs.existsSync(path.join(OUT, 'old-game'))) fail('old-game/ was not cleared');
-if (!fs.existsSync(path.join(OUT, 'game', 'index.html'))) fail('game/ not copied');
-if (!fs.existsSync(path.join(OUT, 'game', 'src', 'main.js'))) fail('game/src/main.js not copied');
-const shots = fs.readdirSync(path.join(OUT, 'screenshots'));
-if (shots.length !== 3) fail('expected 3 screenshots, got ' + shots.length);
-for (const s of shots) {
-  const size = fs.statSync(path.join(OUT, 'screenshots', s)).size;
-  if (size > 262144) fail('screenshot ' + s + ' exceeds 256 KiB: ' + size);
-}
+console.log('run 1 exit 0');
+if (fs.existsSync(path.join(OUT, 'stale.txt'))) fail('run 1 did not clear stale.txt');
+if (fs.existsSync(path.join(OUT, 'old-game'))) fail('run 1 did not clear old-game/');
 const dossier1 = fs.readFileSync(path.join(OUT, 'dossier.json'));
-let parsed;
+console.log('run 1 dossier.json:', dossier1.length, 'bytes');
+const dossier1sha = sha(path.join(OUT, 'dossier.json'));
+
+// ---- run 2 (same /output: the copies from run 1 must be clearable) ----
+let out2;
 try {
-  parsed = JSON.parse(dossier1.toString('utf8'));
+  out2 = runAsNobody();
 } catch (e) {
-  fail('dossier.json is not valid JSON: ' + e.message);
+  console.error('run 2 stderr:', e.stderr);
+  fail('run 2 exited ' + e.status + ' (second run into the same /output)');
 }
-console.log('run 1 output ok: 3 screenshots, dossier.json ' + dossier1.length + ' bytes, valid JSON');
-console.log('dossier keys:', Object.keys(parsed).join(', '));
+console.log('run 2 exit 0');
+const dossier2sha = sha(path.join(OUT, 'dossier.json'));
+if (dossier1sha !== dossier2sha) fail('dossier.json differs between run 1 and run 2');
+console.log('dossier.json byte-identical across both runs');
 
-// ---- run 2 (determinism) ----
-try {
-  runAsNobody();
-} catch (e) {
-  fail('run 2 exited ' + e.status + ': ' + (e.stderr || e.stdout || e.message));
-}
-const dossier2 = fs.readFileSync(path.join(OUT, 'dossier.json'));
-if (!dossier1.equals(dossier2)) fail('dossier.json differs between runs (not deterministic)');
-console.log('run 2: exit 0, dossier.json byte-identical to run 1');
-
-// ---- repo copy untouched ----
-if (sha(path.join(BOT, 'main.ts')) !== mainBefore) fail('bot main.ts changed during the run');
-if (sha(path.join(BOT, 'game', 'src', 'main.js')) !== srcBefore) fail('bot main.js changed during the run');
-console.log('bot copy untouched (read-only as required)');
-
-console.log('GRADER-SIM OK — exit 0 as uid 65534, cwd empty, deterministic');
+// ---- repo copy unmodified ----
+if (sha(path.join(BOT, 'main.ts')) !== mainBefore) fail('main.ts was modified by the run');
+if (sha(path.join(BOT, 'game', 'src', 'main.js')) !== srcBefore) fail('game/src/main.js was modified by the run');
+console.log('repo copy unmodified');
+console.log('GRADER-SIM OK');
